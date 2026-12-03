@@ -49,6 +49,26 @@ public final class SwitchLock: @unchecked Sendable {
         keepRegistryClaim = true
         return SwitchLock(descriptor: descriptor, registryKey: registryKey)
     }
+
+    /// Authentication readers and writers share the same cross-process lock.
+    /// Waiting is cancellable and bounded; a quota probe must not make another
+    /// request fail immediately merely because it is already refreshing a token.
+    public static func acquireWaiting(
+        at url: URL,
+        timeout: Duration = .seconds(30),
+        pollInterval: Duration = .milliseconds(50)
+    ) async throws -> SwitchLock {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while true {
+            try Task.checkCancellation()
+            do { return try acquire(at: url) }
+            catch SwitcherError.switchAlreadyInProgress {
+                guard clock.now < deadline else { throw SwitcherError.switchAlreadyInProgress }
+                try await Task.sleep(for: min(pollInterval, clock.now.duration(to: deadline)))
+            }
+        }
+    }
 }
 
 private final class SwitchLockRegistry: @unchecked Sendable {

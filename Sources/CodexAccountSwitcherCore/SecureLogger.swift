@@ -11,6 +11,10 @@ public enum SecureLogger {
         logger.info("\(Redactor.redact(message), privacy: .public)")
     }
 
+    public static func event(_ message: String) {
+        logger.notice("\(Redactor.redact(message), privacy: .public)")
+    }
+
     public static func error(_ message: String) {
         logger.error("\(Redactor.redact(message), privacy: .public)")
     }

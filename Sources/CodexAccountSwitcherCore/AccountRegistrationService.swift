@@ -20,17 +20,20 @@ public struct LoginChallenge: Equatable, Sendable {
 public struct AccountRegistrationService: Sendable {
     private let binaryURL: URL
     private let profileStore: EncryptedProfileStore
+    private let paths: SwitcherPaths
     private let writer = AtomicFileWriter()
 
-    public init(binaryURL: URL, profileStore: EncryptedProfileStore) {
+    public init(binaryURL: URL, profileStore: EncryptedProfileStore, paths: SwitcherPaths = SwitcherPaths()) {
         self.binaryURL = binaryURL
         self.profileStore = profileStore
+        self.paths = paths
     }
 
     public func register(
         flow: LoginFlow = .browser,
         displayName: String? = nil,
         replacing profileToReplace: AccountProfile? = nil,
+        preservingIdentity: Bool = false,
         presentChallenge: @escaping @Sendable (LoginChallenge) async -> Bool
     ) async throws -> AccountProfile {
         let existing = try await profileStore.loadProfiles()
@@ -54,8 +57,8 @@ public struct AccountRegistrationService: Sendable {
         try writer.write(config, to: temporaryHome.appending(path: "config.toml"))
 
         let connection = AppServerConnection(binaryURL: binaryURL, codexHome: temporaryHome)
-        try await connection.start()
         defer { connection.stop() }
+        try await connection.start()
 
         async let completion = connection.waitForNotification(method: "account/login/completed", timeout: 600)
         let params: JSONValue
@@ -106,6 +109,14 @@ public struct AccountRegistrationService: Sendable {
         let authData = try Data(contentsOf: authFile, options: .mappedIfSafe)
         try AuthCacheValidator.validate(authData)
 
+        // Browser login can take minutes. Serialize only its final publication
+        // with refresh/selection, then resolve the latest profile under the lock.
+        let lock = try await SwitchLock.acquireWaiting(at: paths.switchLockFile)
+        defer { withExtendedLifetime(lock) {} }
+        if let profileToReplace,
+           !(try await profileStore.loadProfiles()).contains(where: { $0.id == profileToReplace.id }) {
+            throw SwitcherError.profileNotFound
+        }
         let matchingProfile: AccountProfile?
         if let email = identity.email {
             matchingProfile = try await profileStore.profile(matchingAccountEmail: email)
@@ -129,13 +140,18 @@ public struct AccountRegistrationService: Sendable {
             planType: identity.planType,
             createdAt: targetProfile?.createdAt ?? Date(),
             lastValidatedAt: Date(),
-            isActive: profileToReplace == nil ? (targetProfile?.isActive ?? false) : false
+            isActive: profileToReplace == nil || preservingIdentity ? (targetProfile?.isActive ?? false) : false
         )
         let secret = ProfileSecret(
             authCache: authData,
             accountEmail: identity.email,
             planType: identity.planType
         )
-        return try await profileStore.save(profile: profile, secret: secret)
+        // Reauthentication is not permission to replace the account behind an
+        // existing nickname. save rejects changed account IDs/emails atomically.
+        return try await profileStore.save(
+            profile: profile, secret: secret,
+            replacingAccount: profileToReplace != nil && !preservingIdentity
+        )
     }
 }

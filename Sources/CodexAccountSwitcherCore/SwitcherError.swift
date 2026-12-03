@@ -8,6 +8,7 @@ public enum SwitcherError: Error, LocalizedError, Sendable {
     case accountAlreadyRegistered(String)
     case profileNotFound
     case activeProcessConflict([String])
+    case producerPauseApprovalRequired([CLIProducerDescriptor], [String])
     case activeProcessTerminationFailed([String])
     case officialAppNotFound
     case officialAppQuitTimedOut
@@ -15,6 +16,7 @@ public enum SwitcherError: Error, LocalizedError, Sendable {
     case forceQuitApprovalRequired
     case accountMismatch(expected: String, actual: String)
     case accountVerificationFailed(String)
+    case targetAuthenticationRejected
     case appServer(String)
     case oneClickSwitchUnavailable(String)
     case switchAlreadyInProgress
@@ -40,6 +42,9 @@ public enum SwitcherError: Error, LocalizedError, Sendable {
             return "로그인한 계정은 이미 \(displayName) 프로필에 등록되어 있습니다."
         case .profileNotFound:
             return "선택한 계정 프로필을 찾지 못했습니다."
+        case .producerPauseApprovalRequired(let producers, _):
+            return "CLI를 다시 실행하는 작업을 전환 동안 잠시 멈춰야 합니다: "
+                + producers.map(\.safeDescription).joined(separator: ", ")
         case .activeProcessConflict(let processes):
             let visible = processes.prefix(5).joined(separator: ", ")
             let remainder = max(processes.count - 5, 0)
@@ -64,6 +69,8 @@ public enum SwitcherError: Error, LocalizedError, Sendable {
             return "검증된 계정이 선택한 프로필과 다릅니다. 예상: \(expected), 실제: \(actual)"
         case .accountVerificationFailed(let message):
             return "새 계정을 검증하지 못했습니다: \(message)"
+        case .targetAuthenticationRejected:
+            return "선택한 계정의 저장 인증을 서버가 거부했습니다. 현재 계정과 실행 중 작업은 유지했습니다. 같은 계정으로 다시 로그인하세요."
         case .appServer(let message):
             return "Codex App Server 오류: \(message)"
         case .oneClickSwitchUnavailable(let message):
@@ -85,5 +92,12 @@ public enum SwitcherError: Error, LocalizedError, Sendable {
         case .claudeCarryOverUnavailable(let message):
             return "세션을 가져올 수 없습니다: \(message)"
         }
+    }
+
+    /// App Server currently reports upstream HTTP failures as message text.
+    /// Do not turn timeouts, offline errors, or quota exhaustion into login errors.
+    public static func isAuthenticationRejection(_ message: String) -> Bool {
+        message.range(of: #"(?i)\b401\b|\bunauthorized\b|\binvalid_grant\b|\brefresh_token_reused\b|\brefresh_token_expired\b"#,
+                      options: .regularExpression) != nil
     }
 }

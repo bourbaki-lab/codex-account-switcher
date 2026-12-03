@@ -4,6 +4,66 @@ import XCTest
 @testable import CodexAccountSwitcherCore
 
 final class SecurityAndProfileTests: XCTestCase {
+    func testAutomaticRefreshRejectsAnotherAccountAndPreservesOriginalSecret() async throws {
+        let root = try TestFixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = EncryptedProfileStore(paths: TestFixtures.paths(root: root), vault: CryptoVault(keyStore: MemoryKeyStore()))
+        let profile = AccountProfile(displayName: "Original")
+        let original = TestFixtures.authentication("original")
+        _ = try await store.save(profile: profile, secret: ProfileSecret(
+            authCache: original, accountEmail: "original@example.com", planType: "pro"
+        ))
+        do {
+            try await store.updateCachedAuthentication(profileID: profile.id,
+                authCache: TestFixtures.authentication("other"),
+                identity: AccountIdentity(type: "chatgpt", email: "other@example.com", planType: "prolite", requiresOpenAIAuth: true))
+            XCTFail("Cross-account refresh must fail")
+        } catch { XCTAssertTrue(error is SwitcherError) }
+        let saved = try await store.secret(for: profile.id)
+        XCTAssertEqual(saved.authCache, original)
+        XCTAssertEqual(saved.accountEmail, "original@example.com")
+    }
+
+    func testIdentityComparisonChecksAccountIDEvenWhenEmailMatches() {
+        func secret(_ id: String) -> ProfileSecret {
+            ProfileSecret(authCache: Data("{\"tokens\":{\"account_id\":\"\(id)\"}}".utf8),
+                          accountEmail: "same@example.com", planType: "pro")
+        }
+        XCTAssertTrue(ProfileIdentity.matches(secret("a"), secret("a")))
+        XCTAssertFalse(ProfileIdentity.matches(secret("a"), secret("b")))
+    }
+
+    func testDuplicateProfilesAreReportedAndEmailLookupRefusesFirstMatch() async throws {
+        let root = try TestFixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = EncryptedProfileStore(paths: TestFixtures.paths(root: root), vault: CryptoVault(keyStore: MemoryKeyStore()))
+        let a = AccountProfile(displayName: "A")
+        let b = AccountProfile(displayName: "B")
+        for profile in [a, b] {
+            _ = try await store.save(profile: profile, secret: ProfileSecret(
+                authCache: TestFixtures.authentication(profile.displayName), accountEmail: profile.id == a.id ? "same@example.com" : "other@example.com", planType: "prolite"
+            ))
+        }
+        // Simulate a legacy on-disk duplicate without allowing new duplicate registrations.
+        let profileDirectory = TestFixtures.paths(root: root).profilesDirectory
+        try Data(contentsOf: profileDirectory.appending(path: "\(a.id.uuidString).casprofile")).write(to: profileDirectory.appending(path: "\(b.id.uuidString).casprofile"))
+        let groups = try await store.duplicateIdentityGroups()
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(Set(groups[0].map(\.id)), [a.id, b.id])
+        do {
+            _ = try await store.profile(matchingAccountEmail: "same@example.com")
+            XCTFail("Ambiguous lookup must fail")
+        } catch { XCTAssertTrue(error is SwitcherError) }
+        // Explicitly reconnecting B to its original account resolves the warning.
+        _ = try await store.save(profile: b, secret: ProfileSecret(
+            authCache: TestFixtures.authentication("restored"), accountEmail: "restored@example.com", planType: "pro"
+        ), replacingAccount: true)
+        let repaired = try await store.duplicateIdentityGroups()
+        XCTAssertTrue(repaired.isEmpty)
+        let matched = try await store.profile(matchingAccountEmail: "same@example.com")
+        XCTAssertEqual(matched?.id, a.id)
+    }
+
     func testAESGCMRoundTripAndTamperRejection() throws {
         let vault = CryptoVault(keyStore: MemoryKeyStore())
         let plaintext = TestFixtures.authentication("account-a")
@@ -136,7 +196,7 @@ final class SecurityAndProfileTests: XCTestCase {
                 authCache: TestFixtures.authentication("new"),
                 accountEmail: "new@example.com",
                 planType: "pro"
-            )
+            ), replacingAccount: true
         )
 
         let profiles = try await store.loadProfiles()

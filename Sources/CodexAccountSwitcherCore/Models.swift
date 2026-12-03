@@ -163,6 +163,7 @@ public struct ProfileSecret: Codable, Equatable, Sendable {
 
 public enum SwitchPhase: String, Codable, Sendable, CaseIterable {
     case idle
+    case checkingTargetAccount
     case checkingProcesses
     case closingConflictingProcesses
     case checkingAuthenticationSource
@@ -173,8 +174,10 @@ public enum SwitchPhase: String, Codable, Sendable, CaseIterable {
     case replacingAuthentication
     case validatingAccount
     case verifyingAuthenticationIsolation
+    case preservingProjectState
     case relaunchingOfficialApp
     case verifyingSessionProtection
+    case verifyingProjectState
     case rollingBack
     case completed
 }

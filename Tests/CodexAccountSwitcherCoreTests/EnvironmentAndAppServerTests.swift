@@ -233,19 +233,24 @@ final class EnvironmentAndAppServerTests: XCTestCase {
     }
 
     func testProcessControllerInterruptsWrapperThenTerminatesExposedNativeChild() async throws {
+        let wrapperIdentity = ProcessInstanceIdentity(pid: 300, startSeconds: 1, startMicroseconds: 0)
+        let nativeIdentity = ProcessInstanceIdentity(pid: 301, startSeconds: 2, startMicroseconds: 0)
         let wrapper = ProcessSummary(
             pid: 300,
             parentPID: 20,
             executable: "/Users/test/.bun/bin/codex",
             isOfficialAppProcess: false,
-            blocksSwitch: true
+            blocksSwitch: true,
+            instanceIdentity: wrapperIdentity,
+            terminationTargets: [wrapperIdentity, nativeIdentity]
         )
         let native = ProcessSummary(
             pid: 301,
             parentPID: 1,
             executable: "/opt/homebrew/bin/codex",
             isOfficialAppProcess: false,
-            blocksSwitch: true
+            blocksSwitch: true,
+            instanceIdentity: nativeIdentity
         )
         let state = FakeProcessControlState(
             blockers: [wrapper],
@@ -254,7 +259,8 @@ final class EnvironmentAndAppServerTests: XCTestCase {
         )
         let controller = CodexProcessController(
             scanner: FakeProcessScanner(state: state),
-            signalSender: FakeProcessSignalSender(state: state)
+            signalSender: FakeProcessSignalSender(state: state),
+            identityReader: FakeProcessIdentityReader(state: state)
         )
 
         try await controller.closeConflictingProcesses(
@@ -277,7 +283,8 @@ final class EnvironmentAndAppServerTests: XCTestCase {
             parentPID: 20,
             executable: "/opt/homebrew/bin/codex",
             isOfficialAppProcess: false,
-            blocksSwitch: true
+            blocksSwitch: true,
+            instanceIdentity: ProcessInstanceIdentity(pid: 500, startSeconds: 1, startMicroseconds: 0)
         )
         let state = FakeProcessControlState(
             blockers: [blocker],
@@ -286,7 +293,8 @@ final class EnvironmentAndAppServerTests: XCTestCase {
         )
         let controller = CodexProcessController(
             scanner: FakeProcessScanner(state: state),
-            signalSender: FakeProcessSignalSender(state: state)
+            signalSender: FakeProcessSignalSender(state: state),
+            identityReader: FakeProcessIdentityReader(state: state)
         )
 
         do {
@@ -520,6 +528,8 @@ private final class FakeProcessControlState: @unchecked Sendable {
             if clearsOnTerminate {
                 blockers = []
             }
+        case .forceKill:
+            break
         }
     }
 
@@ -531,6 +541,10 @@ private final class FakeProcessControlState: @unchecked Sendable {
 
     func currentBlockers() -> [ProcessSummary] {
         scan()
+    }
+
+    func instance(for pid: Int32) -> ProcessInstanceIdentity? {
+        scan().flatMap { $0.terminationTargets + [$0.instanceIdentity].compactMap { $0 } }.first { $0.pid == pid }
     }
 }
 
@@ -547,5 +561,13 @@ private struct FakeProcessSignalSender: ProcessSignaling {
 
     func send(_ signal: ProcessTerminationSignal, to pid: Int32) throws {
         state.record(signal, pid: pid)
+    }
+}
+
+private struct FakeProcessIdentityReader: ProcessIdentityReading {
+    let state: FakeProcessControlState
+
+    func identity(for pid: Int32) -> ProcessInstanceIdentity? {
+        state.instance(for: pid)
     }
 }

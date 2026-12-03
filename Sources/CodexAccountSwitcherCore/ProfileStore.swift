@@ -24,10 +24,33 @@ public actor EncryptedProfileStore {
     }
 
     @discardableResult
-    public func save(profile: AccountProfile, secret: ProfileSecret) throws -> AccountProfile {
+    public func save(
+        profile: AccountProfile,
+        secret: ProfileSecret,
+        replacingAccount: Bool = false
+    ) throws -> AccountProfile {
         try AuthCacheValidator.validate(secret.authCache)
         try prepareDirectories()
         var profiles = try loadProfiles()
+
+        if profiles.contains(where: { $0.id == profile.id }) {
+            let existing = try self.secret(for: profile.id)
+            if !ProfileIdentity.matches(existing, secret) {
+                guard replacingAccount else {
+                    throw SwitcherError.accountVerificationFailed("다른 계정으로 변경하려면 명시적인 계정 재연결이 필요합니다")
+                }
+            }
+        }
+        for other in profiles where other.id != profile.id {
+            if ProfileIdentity.matches(try self.secret(for: other.id), secret) {
+                throw SwitcherError.accountAlreadyRegistered(other.displayName)
+            }
+        }
+        // Keep the old encrypted identity before an explicit reconnection.
+        // Routine token refresh cannot change identity and does not grow history.
+        if replacingAccount, let existing = profiles.first(where: { $0.id == profile.id }) {
+            try archiveProfile(existing)
+        }
 
         let secretData = try encoder.encode(secret)
         let encrypted = try vault.encrypt(secretData)
@@ -46,15 +69,32 @@ public actor EncryptedProfileStore {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedEmail.isEmpty else { return nil }
 
+        var matches: [AccountProfile] = []
         for profile in try loadProfiles() {
             guard
                 let secret = try? secret(for: profile.id),
                 let storedEmail = secret.accountEmail,
                 storedEmail.caseInsensitiveCompare(normalizedEmail) == .orderedSame
             else { continue }
-            return profile
+            matches.append(profile)
         }
-        return nil
+        guard matches.count <= 1 else {
+            throw SwitcherError.accountVerificationFailed("여러 프로필이 같은 계정에 연결되어 있습니다: \(matches.map(\.displayName).joined(separator: ", "))")
+        }
+        return matches.first
+    }
+
+    public func duplicateIdentityGroups() throws -> [[AccountProfile]] {
+        var groups: [(ProfileSecret, [AccountProfile])] = []
+        for profile in try loadProfiles() {
+            let secret = try secret(for: profile.id)
+            if let index = groups.firstIndex(where: { ProfileIdentity.matches($0.0, secret) }) {
+                groups[index].1.append(profile)
+            } else {
+                groups.append((secret, [profile]))
+            }
+        }
+        return groups.map(\.1).filter { $0.count > 1 }
     }
 
     public func secret(for profileID: UUID) throws -> ProfileSecret {
@@ -74,6 +114,11 @@ public actor EncryptedProfileStore {
         authCache: Data,
         identity: AccountIdentity
     ) throws {
+        let existing = try secret(for: profileID)
+        let incoming = ProfileSecret(authCache: authCache, accountEmail: identity.email, planType: identity.planType)
+        guard ProfileIdentity.matches(existing, incoming) else {
+            throw SwitcherError.accountVerificationFailed("다른 계정의 인증으로 저장 프로필을 덮어쓸 수 없습니다")
+        }
         let profiles = try loadProfiles()
         guard let index = profiles.firstIndex(where: { $0.id == profileID }) else {
             throw SwitcherError.profileNotFound
@@ -90,6 +135,11 @@ public actor EncryptedProfileStore {
         var profiles = try loadProfiles()
         guard profiles.contains(where: { $0.id == profileID }) else {
             throw SwitcherError.profileNotFound
+        }
+        let saved = try secret(for: profileID)
+        guard let expected = saved.accountEmail, let actual = identity.email,
+              expected.caseInsensitiveCompare(actual) == .orderedSame else {
+            throw SwitcherError.accountVerificationFailed("활성 계정 표시가 저장된 프로필 계정과 다릅니다")
         }
         for index in profiles.indices {
             profiles[index].isActive = profiles[index].id == profileID
@@ -121,6 +171,9 @@ public actor EncryptedProfileStore {
 
     public func delete(_ profileID: UUID) throws {
         var profiles = try loadProfiles()
+        if let profile = profiles.first(where: { $0.id == profileID }) {
+            try archiveProfile(profile)
+        }
         profiles.removeAll { $0.id == profileID }
         try saveMetadata(profiles)
         let file = profileFile(for: profileID)
@@ -142,6 +195,17 @@ public actor EncryptedProfileStore {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+    }
+
+    private func archiveProfile(_ profile: AccountProfile) throws {
+        let directory = paths.applicationSupport.appending(path: "ProfileHistory", directoryHint: .isDirectory)
+            .appending(path: profile.id.uuidString, directoryHint: .isDirectory)
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let encrypted = try Data(contentsOf: profileFile(for: profile.id))
+        try writer.write(encrypted, to: directory.appending(path: "profile.casprofile"))
+        try writer.write(try encoder.encode(profile), to: directory.appending(path: "profile.json"))
     }
 
     private func saveMetadata(_ profiles: [AccountProfile]) throws {

@@ -6,9 +6,10 @@ public enum QuotaSnapshots {
     /// 5시간 한도는 상태 표시에만 쓰고 소진 계산에는 넣지 않는다.
     public static func codex(
         profiles: [AccountProfile],
-        limits: [UUID: (rateLimits: AccountRateLimits, checkedAt: Date)]
+        limits: [UUID: (rateLimits: AccountRateLimits, checkedAt: Date)],
+        excludedProfileIDs: Set<UUID> = []
     ) -> [QuotaAccountSnapshot] {
-        profiles.map { profile in
+        profiles.filter { !excludedProfileIDs.contains($0.id) }.map { profile in
             let entry = limits[profile.id]
             var session: QuotaWindowState?
             var weekly: QuotaWindowState?

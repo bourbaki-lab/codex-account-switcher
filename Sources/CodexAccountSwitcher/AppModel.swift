@@ -28,24 +28,43 @@ final class AppModel: ObservableObject {
     @Published var rateLimitProfileID: UUID?
     @Published var profileRateLimits: [UUID: ProfileRateLimitStatus] = [:]
     @Published var profileRateLimitFailures: [UUID: String] = [:]
+    @Published var profileIdentityWarnings: [UUID: String] = [:]
     @Published var lastRateLimitRefreshAt: Date?
     @Published var isRefreshingRateLimits = false
     @Published var usage: AccountUsageSummary?
     @Published var phase: SwitchPhase = .idle
     @Published var statusMessage = "환경 확인 대기 중"
     @Published var isBusy = false
+    @Published var routingThreadID = ""
+    @Published var routingState = AccountRoutingState()
+    @Published var routingSessions: [AccountRoutingSession] = []
+    @Published private(set) var relayServiceReady = false
+    @Published private(set) var relayServiceError: String?
     @Published var continuityRecord: ContinuityTestRecord?
     @Published var lastSnapshotComparison: SnapshotComparison?
     @Published var oneClickSwitchAvailability = OneClickSwitchAvailability.unavailable("환경 확인 중")
 
     let paths = SwitcherPaths()
     let profileStore: EncryptedProfileStore
+    let profileCredentialCoordinator: ProfileCredentialCoordinator
     let continuityStore: ContinuityTestStore
     private var didBootstrap = false
 
     init() {
-        profileStore = EncryptedProfileStore(paths: paths)
+        let store = EncryptedProfileStore(paths: paths)
+        profileStore = store
+        profileCredentialCoordinator = ProfileCredentialCoordinator(paths: paths, store: store)
         continuityStore = ContinuityTestStore(paths: paths)
+    }
+
+    func relayServiceDidStart() {
+        relayServiceReady = true
+        relayServiceError = nil
+    }
+
+    func relayServiceDidFail(_ error: Error) {
+        relayServiceReady = false
+        relayServiceError = "계정 중계 시작 실패: \(Redactor.redact(error.localizedDescription))"
     }
 
     func bootstrap() async {
@@ -65,6 +84,7 @@ final class AppModel: ObservableObject {
         rateLimitProfileID = nil
         profileRateLimits = [:]
         profileRateLimitFailures = [:]
+        profileIdentityWarnings = [:]
         lastRateLimitRefreshAt = nil
         usage = nil
         oneClickSwitchAvailability = .unavailable("환경 확인 중")
@@ -78,37 +98,31 @@ final class AppModel: ObservableObject {
                 accountDisplayMode = .officialHostManaged
                 statusMessage = "공식 앱은 호스트 관리 인증을 사용 중입니다. auth.json 계정 한도를 확인합니다"
                 SecureLogger.info("공식 앱 호스트 관리 인증 감지: auth.json 계정을 현재 계정으로 표시하지 않음")
-            } else if let client = appServerClient(from: report) {
-                let identity = try await client.readAccount(refreshToken: false)
+            } else if report.authFileExists {
+                let result = try await readAuthenticationFileUsage()
+                let identity = result.account
                 storedAccount = identity
                 currentAccount = identity
-                do {
-                    rateLimits = try await client.readRateLimits()
-                    rateLimitFailure = rateLimits == nil
-                        ? rateLimitUnavailableMessage(for: identity, requestFailed: false)
-                        : nil
-                } catch {
-                    rateLimits = nil
-                    rateLimitFailure = rateLimitUnavailableMessage(for: identity, requestFailed: true)
-                    SecureLogger.error("account/rateLimits/read 실패: \(Redactor.redact(error.localizedDescription))")
-                }
-                usage = try? await client.readUsage()
+                rateLimits = result.rateLimits
+                rateLimitFailure = rateLimits == nil
+                    ? rateLimitUnavailableMessage(for: identity, requestFailed: result.rateLimitErrorDescription != nil)
+                    : nil
+                // The read-only usage endpoint does not provide lifetime usage.
+                usage = nil
                 accountDisplayMode = .storedAuthentication
-                if let identity {
-                    try await reconcileActiveProfile(using: identity)
-                }
-                statusMessage = identity == nil ? "로그인이 필요합니다" : "저장된 인증 계정을 확인했습니다"
+                try await reconcileActiveProfile(using: identity)
+                statusMessage = "저장된 인증 계정을 확인했습니다"
                 if let storedAccount {
                     SecureLogger.info(
-                        "account/read 성공 email=\(Redactor.maskEmail(storedAccount.email) ?? "none") plan=\(storedAccount.planType ?? "unknown")"
+                        "저장 인증 읽기 전용 확인 성공 email=\(Redactor.maskEmail(storedAccount.email) ?? "none") plan=\(storedAccount.planType ?? "unknown")"
                     )
                 }
                 if let primary = rateLimits?.primary {
-                    SecureLogger.info("account/rateLimits/read 성공 usedPercent=\(Int(primary.usedPercent))")
+                    SecureLogger.info("저장 인증 한도 조회 성공 usedPercent=\(Int(primary.usedPercent))")
                 }
             } else {
                 accountDisplayMode = .storedAuthentication
-                statusMessage = "Codex App Server 실행 파일을 찾지 못했습니다"
+                statusMessage = "로그인이 필요합니다"
             }
             if let binary = binaryURL(from: report) {
                 await refreshProfileRateLimits(binaryURL: binary)
@@ -198,29 +212,33 @@ final class AppModel: ObservableObject {
             }
             isBusy = true
             do {
-                let data = try Data(contentsOf: paths.authFile, options: .mappedIfSafe)
-                try AuthCacheValidator.validate(data)
                 let matchingProfile: AccountProfile?
-                if let email = identity.email {
-                    matchingProfile = try await profileStore.profile(matchingAccountEmail: email)
-                } else {
-                    matchingProfile = nil
+                do {
+                    let lock = try await SwitchLock.acquireWaiting(at: paths.switchLockFile)
+                    defer { withExtendedLifetime(lock) {} }
+                    let data = try Data(contentsOf: paths.authFile, options: .mappedIfSafe)
+                    try AuthCacheValidator.validate(data)
+                    if let email = identity.email {
+                        matchingProfile = try await profileStore.profile(matchingAccountEmail: email)
+                    } else {
+                        matchingProfile = nil
+                    }
+                    let profile = AccountProfile(
+                        id: matchingProfile?.id ?? UUID(),
+                        displayName: matchingProfile?.displayName
+                            ?? "\((identity.planType ?? "ChatGPT").capitalized) Account \(profiles.count + 1)",
+                        maskedEmail: Redactor.maskEmail(identity.email),
+                        planType: identity.planType,
+                        createdAt: matchingProfile?.createdAt ?? Date(),
+                        lastValidatedAt: Date(),
+                        isActive: true
+                    )
+                    _ = try await profileStore.save(
+                        profile: profile,
+                        secret: ProfileSecret(authCache: data, accountEmail: identity.email, planType: identity.planType)
+                    )
+                    try await profileStore.markActive(profile.id, identity: identity)
                 }
-                let profile = AccountProfile(
-                    id: matchingProfile?.id ?? UUID(),
-                    displayName: matchingProfile?.displayName
-                        ?? "\((identity.planType ?? "ChatGPT").capitalized) Account \(profiles.count + 1)",
-                    maskedEmail: Redactor.maskEmail(identity.email),
-                    planType: identity.planType,
-                    createdAt: matchingProfile?.createdAt ?? Date(),
-                    lastValidatedAt: Date(),
-                    isActive: true
-                )
-                _ = try await profileStore.save(
-                    profile: profile,
-                    secret: ProfileSecret(authCache: data, accountEmail: identity.email, planType: identity.planType)
-                )
-                try await profileStore.markActive(profile.id, identity: identity)
                 profiles = try await profileStore.loadProfiles()
                 if let report = environment, let binary = binaryURL(from: report) {
                     await refreshProfileRateLimits(binaryURL: binary)
@@ -238,17 +256,24 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addAccount(flow: LoginFlow = .browser, replacing profile: AccountProfile? = nil) {
+    func addAccount(flow: LoginFlow = .browser, replacing profile: AccountProfile? = nil, preservingIdentity: Bool = false) {
+        guard !isBusy else { return }
+        isBusy = true
         Task {
+            // A background quota probe can rotate saved credentials. Finish it
+            // before starting a login that replaces those credentials.
+            while isRefreshingRateLimits && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            defer { isBusy = false }
             guard let report = environment, let binary = binaryURL(from: report) else {
                 statusMessage = "Codex App Server 실행 파일을 찾지 못했습니다"
                 return
             }
-            isBusy = true
-            statusMessage = profile == nil ? "공식 ChatGPT 로그인 준비 중" : "교체할 계정 로그인 준비 중"
+            statusMessage = preservingIdentity ? "\(profile?.displayName ?? "선택한 계정") 재로그인 준비 중" : (profile == nil ? "공식 ChatGPT 로그인 준비 중" : "교체할 계정 로그인 준비 중")
             do {
-                let registration = AccountRegistrationService(binaryURL: binary, profileStore: profileStore)
-                let registeredProfile = try await registration.register(flow: flow, replacing: profile) { challenge in
+                let registration = AccountRegistrationService(binaryURL: binary, profileStore: profileStore, paths: paths)
+                let registeredProfile = try await registration.register(flow: flow, replacing: profile, preservingIdentity: preservingIdentity) { challenge in
                     await MainActor.run {
                         if let code = challenge.userCode {
                             NSPasteboard.general.clearContents()
@@ -263,7 +288,9 @@ final class AppModel: ObservableObject {
                 }
                 if let profile {
                     let remainsActive = profiles.first(where: { $0.id == registeredProfile.id })?.isActive == true
-                    statusMessage = remainsActive
+                    statusMessage = preservingIdentity
+                        ? "\(profile.displayName) 재로그인을 완료했습니다. 전환을 눌러 적용하세요"
+                        : remainsActive
                         ? "\(profile.displayName)의 저장된 인증을 갱신했습니다"
                         : "\(profile.displayName)의 저장 계정을 변경했습니다. 적용하려면 전환을 누르세요"
                 } else {
@@ -280,8 +307,50 @@ final class AppModel: ObservableObject {
                 statusMessage = Redactor.redact(error.localizedDescription)
                 SecureLogger.error(statusMessage)
             }
-            isBusy = false
         }
+    }
+
+    func reauthenticate(_ profile: AccountProfile, flow: LoginFlow = .browser) {
+        addAccount(flow: flow, replacing: profile, preservingIdentity: true)
+    }
+
+    func refreshRoutingStatus() {
+        let store = AccountRoutingStore(paths: paths)
+        if let state = try? store.read() { routingState = state }
+        if let sessions = try? store.recentSessions() { routingSessions = sessions }
+        if routingThreadID.isEmpty {
+            routingThreadID = routingState.threads.keys.sorted().first ?? routingSessions.first?.threadID ?? ""
+        }
+    }
+
+    func selectRoutingAccount(_ profile: AccountProfile) {
+        guard !isBusy, UUID(uuidString: routingThreadID) != nil else { return }
+        guard relayServiceReady else {
+            statusMessage = relayServiceError ?? "계정 중계 서비스를 시작하는 중입니다"
+            return
+        }
+        let thread = routingThreadID
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            while isRefreshingRateLimits && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(100)) }
+            do {
+                guard let report = environment, let binary = binaryURL(from: report) else {
+                    throw SwitcherError.officialAppNotFound
+                }
+                try await profileCredentialCoordinator.select(profileID: profile.id, threadID: thread, binaryURL: binary)
+                refreshRoutingStatus()
+                statusMessage = "선택한 기존 대화의 다음 요청부터 \(profile.displayName) 사용 · 앱 재시작 없음"
+            } catch { statusMessage = Redactor.redact(error.localizedDescription) }
+        }
+    }
+
+    func clearRoutingAccount() {
+        do {
+            try AccountRoutingStore(paths: paths).select(profileID: nil, threadID: routingThreadID)
+            refreshRoutingStatus()
+            statusMessage = "다음 요청부터 공식 앱 로그인 계정 사용"
+        } catch { statusMessage = Redactor.redact(error.localizedDescription) }
     }
 
     func requestAccountChange(_ profile: AccountProfile, flow: LoginFlow) {
@@ -426,7 +495,8 @@ final class AppModel: ObservableObject {
                     paths: paths,
                     officialApp: app,
                     profileStore: profileStore,
-                    accountProbe: client
+                    accountProbe: client,
+                    targetAccountProbe: ProfileRateLimitProbe(binaryURL: client.binaryURL)
                 )
                 try await coordinator.emergencyRestore()
                 statusMessage = "마지막 인증 백업을 복원했습니다"
@@ -504,10 +574,16 @@ final class AppModel: ObservableObject {
     }
 
     func deleteProfile(_ profile: AccountProfile) {
+        guard !isBusy, !isRefreshingRateLimits else { return }
+        isBusy = true
         Task {
+            defer { isBusy = false }
             do {
-                try await profileStore.delete(profile.id)
+                // Re-check the routing file under the coordinator's locks. A
+                // socket selection may have changed it since the menu opened.
+                try await profileCredentialCoordinator.delete(profileID: profile.id)
                 profiles = try await profileStore.loadProfiles()
+                refreshRoutingStatus()
                 profileRateLimits[profile.id] = nil
                 profileRateLimitFailures[profile.id] = nil
                 if rateLimitProfileID == profile.id {
@@ -525,7 +601,9 @@ final class AppModel: ObservableObject {
     private func performSwitch(
         to profile: AccountProfile,
         forceQuitApproved: Bool,
-        closeConflictingProcessesApproved: Bool
+        closeConflictingProcessesApproved: Bool,
+        forceKillCLIApproved: Bool = false,
+        approvedCLIProducers: [CLIProducerDescriptor] = []
     ) {
         guard !isBusy else {
             statusMessage = "다른 작업이 끝난 뒤 다시 전환하세요"
@@ -553,20 +631,25 @@ final class AppModel: ObservableObject {
                     paths: paths,
                     officialApp: app,
                     profileStore: profileStore,
-                    accountProbe: client
+                    accountProbe: client,
+                    targetAccountProbe: ProfileRateLimitProbe(binaryURL: client.binaryURL)
                 )
+                SecureLogger.event("전환 요청 profile=\(profile.id.uuidString) cliForce=\(forceKillCLIApproved) pausedProducers=\(approvedCLIProducers.count)")
                 let result = try await coordinator.switchAccount(
                     to: profile.id,
                     forceQuitApproved: forceQuitApproved,
-                    closeConflictingProcessesApproved: closeConflictingProcessesApproved
+                    closeConflictingProcessesApproved: closeConflictingProcessesApproved,
+                    forceKillCLIApproved: forceKillCLIApproved,
+                    approvedCLIProducers: approvedCLIProducers
                 ) { [weak self] phase in
                     self?.phase = phase
                     self?.statusMessage = phase.koreanDescription
-                    SecureLogger.info("계정 전환 단계=\(phase.rawValue)")
+                    SecureLogger.event("계정 전환 단계=\(phase.rawValue)")
                 }
-                currentAccount = result.account
+                let isHostManaged = report.officialAppAuthenticationMode == .hostManaged
+                currentAccount = isHostManaged ? nil : result.account
                 storedAccount = result.account
-                accountDisplayMode = .switchVerified
+                accountDisplayMode = isHostManaged ? .officialHostManaged : .switchVerified
                 rateLimits = result.rateLimits
                 rateLimitFailure = result.rateLimits == nil
                     ? rateLimitUnavailableMessage(for: result.account, requestFailed: false)
@@ -587,9 +670,12 @@ final class AppModel: ObservableObject {
                     officialAppAuthenticationMode: report.officialAppAuthenticationMode,
                     runtimeIdentityAvailable: true
                 )
-                statusMessage = result.snapshotChanges.modified.isEmpty
-                    ? "계정 전환 및 세션 보호 확인 완료"
-                    : "계정은 전환됐고 보호 파일 변경 \(result.snapshotChanges.modified.count)건을 기록했습니다"
+                statusMessage = isHostManaged
+                    ? "저장 인증과 서버 한도 확인 완료 · 공식 앱의 실제 계정 확인 필요"
+                    : "저장 인증 전환 및 서버 한도 확인 완료"
+                if !result.snapshotChanges.modified.isEmpty {
+                    statusMessage += " · 보호 파일 변경 \(result.snapshotChanges.modified.count)건 기록"
+                }
             } catch SwitcherError.forceQuitApprovalRequired {
                 isBusy = false
                 phase = .idle
@@ -602,10 +688,29 @@ final class AppModel: ObservableObject {
                     performSwitch(
                         to: profile,
                         forceQuitApproved: true,
-                        closeConflictingProcessesApproved: closeConflictingProcessesApproved
+                        closeConflictingProcessesApproved: closeConflictingProcessesApproved,
+                        forceKillCLIApproved: forceKillCLIApproved,
+                        approvedCLIProducers: approvedCLIProducers
                     )
                 } else {
                     statusMessage = "계정 전환을 취소했습니다"
+                }
+                return
+            } catch SwitcherError.producerPauseApprovalRequired(let producers, let blockers) {
+                isBusy = false
+                phase = .idle
+                let names = Array(Set(producers.map(\.safeDescription))).sorted().joined(separator: "\n")
+                let alert = NSAlert()
+                alert.messageText = "자동 작업을 잠시 멈추고 전환할까요?"
+                alert.informativeText = "아래 작업이 CLI를 다시 실행하고 있습니다. 전환 동안 작업을 잠시 멈추고 아래 CLI를 모두 종료합니다. 응답하지 않는 CLI는 강제 종료하며 진행 중인 호출이 중단됩니다. 전환 후 작업을 자동 재개하고, 재개 실패 시 오류를 표시합니다.\n\n자동 작업:\n\(names)\n\n종료할 CLI:\n\(blockers.joined(separator: "\n"))"
+                alert.addButton(withTitle: "작업 일시정지·CLI 종료 후 전환")
+                alert.addButton(withTitle: "취소")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    performSwitch(to: profile, forceQuitApproved: forceQuitApproved,
+                                  closeConflictingProcessesApproved: true, forceKillCLIApproved: true,
+                                  approvedCLIProducers: producers)
+                } else {
+                    statusMessage = "자동 작업을 유지하고 전환을 취소했습니다"
                 }
                 return
             } catch SwitcherError.activeProcessConflict(let blockers) {
@@ -617,17 +722,42 @@ final class AppModel: ObservableObject {
                 }
                 let alert = NSAlert()
                 alert.messageText = "Codex CLI 세션 \(blockers.count)개를 종료할까요?"
-                alert.informativeText = "열린 CLI 작업은 중단될 수 있습니다. 먼저 Ctrl+C 방식으로 중단을 요청하고, 남아 있으면 정상 종료한 뒤 계정 전환을 계속합니다. 강제 종료는 하지 않습니다.\n\n\(blockers.joined(separator: ", "))"
-                alert.addButton(withTitle: "CLI 종료 후 전환")
+                alert.informativeText = "진행 중인 CLI 호출이 중단됩니다. 강제 종료를 선택하면 정상 종료에 응답하지 않는 CLI도 종료합니다. 자동 실행 작업이 새 CLI를 만들면 전환을 중단합니다.\n\n\(blockers.joined(separator: ", "))"
+                alert.addButton(withTitle: "CLI 강제 종료 후 전환")
+                alert.addButton(withTitle: "정상 종료 후 전환")
                 alert.addButton(withTitle: "취소")
-                if alert.runModal() == .alertFirstButtonReturn {
+                let response = alert.runModal()
+                if response == .alertFirstButtonReturn || response == .alertSecondButtonReturn {
                     performSwitch(
                         to: profile,
                         forceQuitApproved: forceQuitApproved,
-                        closeConflictingProcessesApproved: true
+                        closeConflictingProcessesApproved: true,
+                        forceKillCLIApproved: response == .alertFirstButtonReturn,
+                        approvedCLIProducers: approvedCLIProducers
                     )
                 } else {
                     statusMessage = "CLI 세션을 유지하고 계정 전환을 취소했습니다"
+                }
+                return
+            } catch SwitcherError.activeProcessTerminationFailed(let blockers) {
+                isBusy = false
+                phase = .idle
+                SecureLogger.error(SwitcherError.activeProcessTerminationFailed(blockers).localizedDescription)
+                guard !forceKillCLIApproved else {
+                    statusMessage = "CLI가 다시 실행되었거나 종료를 확인하지 못했습니다. 계정 전환은 진행하지 않았습니다. 자동 실행 작업을 멈춘 뒤 다시 전환하세요."
+                    return
+                }
+                let alert = NSAlert()
+                alert.messageText = "응답하지 않는 CLI를 강제 종료할까요?"
+                alert.informativeText = "진행 중인 CLI 호출이 끊깁니다. 공식 앱 로그아웃 없이 CLI를 종료하고 계정 전환을 다시 시도합니다.\n\n\(blockers.joined(separator: ", "))"
+                alert.addButton(withTitle: "CLI 강제 종료 후 전환")
+                alert.addButton(withTitle: "취소")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    performSwitch(to: profile, forceQuitApproved: forceQuitApproved,
+                                  closeConflictingProcessesApproved: true, forceKillCLIApproved: true,
+                                  approvedCLIProducers: approvedCLIProducers)
+                } else {
+                    statusMessage = "CLI 강제 종료를 취소했습니다. 계정 인증은 변경하지 않았습니다."
                 }
                 return
             } catch SwitcherError.oneClickSwitchUnavailable(let reason) {
@@ -635,19 +765,32 @@ final class AppModel: ObservableObject {
                 oneClickSwitchAvailability = .unavailable(reason)
                 statusMessage = SwitcherError.oneClickSwitchUnavailable(reason).localizedDescription
                 SecureLogger.error(statusMessage)
+            } catch SwitcherError.targetAuthenticationRejected {
+                phase = .idle
+                isBusy = false
+                statusMessage = "\(profile.displayName) 재로그인 필요. 현재 계정과 실행 중 작업은 유지했습니다"
+                profileRateLimitFailures[profile.id] = "재로그인 필요"
+                SecureLogger.error("대상 계정 사전 인증 거부 profile=\(profile.id.uuidString); 앱/CLI 종료 및 공용 인증 교체 없음")
+                let alert = NSAlert()
+                alert.messageText = "\(profile.displayName) 계정으로 다시 로그인하세요"
+                alert.informativeText = "저장된 인증을 서버가 거부해 전환 전에 중단했습니다. 브라우저에서 이 프로필과 같은 계정으로 로그인하세요. 다른 계정은 저장하지 않습니다."
+                alert.addButton(withTitle: "브라우저로 재로그인")
+                alert.addButton(withTitle: "닫기")
+                if alert.runModal() == .alertFirstButtonReturn { reauthenticate(profile) }
+                return
             } catch SwitcherError.accountVerificationFailed(let reason) {
                 phase = .idle
                 isBusy = false
                 let safeReason = Redactor.redact(reason)
-                statusMessage = "\(profile.displayName) 적용 검증 실패: \(safeReason). 이전 계정으로 복구했습니다"
+                statusMessage = "\(profile.displayName) 적용 검증 실패: \(safeReason). 전환을 완료하지 않았습니다"
                 SecureLogger.error("계정 검증 실패: \(safeReason)")
                 let alert = NSAlert()
                 alert.messageText = "\(profile.displayName)의 저장 인증을 갱신할까요?"
-                alert.informativeText = "전환은 취소되고 이전 계정으로 복구됐습니다. Device Code로 이 프로필의 인증을 다시 받은 뒤 재시도할 수 있습니다."
+                alert.informativeText = "선택한 계정의 인증을 확인하지 못해 전환을 완료하지 않았습니다. Device Code로 이 프로필의 인증을 다시 받은 뒤 재시도할 수 있습니다."
                 alert.addButton(withTitle: "Device Code로 갱신")
                 alert.addButton(withTitle: "닫기")
                 if alert.runModal() == .alertFirstButtonReturn {
-                    addAccount(flow: .deviceCode, replacing: profile)
+                    reauthenticate(profile, flow: .deviceCode)
                 }
                 return
             } catch {
@@ -660,35 +803,41 @@ final class AppModel: ObservableObject {
     }
 
     private func reconcileActiveProfile(using identity: AccountIdentity) async throws {
-        guard let email = identity.email else { return }
-        for profile in profiles {
-            if let secret = try? await profileStore.secret(for: profile.id),
-               let stored = secret.accountEmail,
-               stored.caseInsensitiveCompare(email) == .orderedSame {
-                try await profileStore.markActive(profile.id, identity: identity)
-                profiles = try await profileStore.loadProfiles()
-                return
-            }
-        }
+        guard let email = identity.email,
+              let profile = try? await profileStore.profile(matchingAccountEmail: email) else { return }
+        try await profileStore.markActive(profile.id, identity: identity)
+        profiles = try await profileStore.loadProfiles()
     }
 
     private func refreshProfileRateLimits(binaryURL: URL) async {
         let targetProfiles = profiles
         let store = profileStore
+        let credentialCoordinator = profileCredentialCoordinator
+        var warnings: [UUID: String] = [:]
+        do {
+            for group in try await store.duplicateIdentityGroups() {
+                let names = group.map(\.displayName).joined(separator: ", ")
+                for profile in group {
+                    warnings[profile.id] = "동일 계정 연결: \(names) · 원래 계정을 다시 연결하세요"
+                }
+            }
+        } catch {
+            for profile in targetProfiles { warnings[profile.id] = "계정 연결 확인 실패 · 새로고침 필요" }
+        }
+        profileIdentityWarnings = warnings
+        if !warnings.isEmpty {
+            SecureLogger.info("계정 연결 확인 필요: 프로필 \(warnings.count)개 한도 표시·추천 제외")
+        }
+        let excludedIDs = Set(warnings.keys)
+        for id in excludedIDs { profileRateLimits[id] = nil }
         let outcomes = await withTaskGroup(
             of: (UUID, ProfileRateLimitProbeResult?, String?).self,
             returning: [(UUID, ProfileRateLimitProbeResult?, String?)].self
         ) { group in
-            for profile in targetProfiles {
+            for profile in targetProfiles where !excludedIDs.contains(profile.id) {
                 group.addTask {
                     do {
-                        let secret = try await store.secret(for: profile.id)
-                        let result = try await ProfileRateLimitProbe(binaryURL: binaryURL).read(secret: secret)
-                        try await store.updateCachedAuthentication(
-                            profileID: profile.id,
-                            authCache: result.refreshedAuthCache,
-                            identity: result.account
-                        )
+                        let result = try await credentialCoordinator.probe(profileID: profile.id, binaryURL: binaryURL)
                         return (profile.id, result, nil)
                     } catch {
                         return (profile.id, nil, Redactor.redact(error.localizedDescription))
@@ -707,6 +856,7 @@ final class AppModel: ObservableObject {
         var failures: [UUID: String] = [:]
         for (profileID, result, errorMessage) in outcomes {
             if let result, let limits = result.rateLimits {
+                SecureLogger.info("저장 프로필 한도 조회 성공 id=\(profileID.uuidString) plan=\(limits.planType ?? "unknown") primaryRemaining=\(limits.primary?.remainingPercent.description ?? "none") secondaryRemaining=\(limits.secondary?.remainingPercent.description ?? "none")")
                 refreshed[profileID] = ProfileRateLimitStatus(
                     account: result.account,
                     rateLimits: limits,
@@ -714,7 +864,8 @@ final class AppModel: ObservableObject {
                 )
             } else if let result {
                 let requestFailed = result.rateLimitErrorDescription != nil
-                failures[profileID] = rateLimitUnavailableMessage(
+                failures[profileID] = result.rateLimitErrorDescription.map(SwitcherError.isAuthenticationRejection) == true
+                    ? "재로그인 필요" : rateLimitUnavailableMessage(
                     for: result.account,
                     requestFailed: requestFailed
                 )
@@ -722,7 +873,7 @@ final class AppModel: ObservableObject {
                     SecureLogger.error("저장 프로필 한도 응답 실패 id=\(profileID.uuidString) error=\(rateLimitError)")
                 }
             } else if let errorMessage {
-                failures[profileID] = "인증 갱신 필요"
+                failures[profileID] = SwitcherError.isAuthenticationRejection(errorMessage) ? "재로그인 필요" : "조회 실패 · 다시 확인"
                 SecureLogger.error("저장 프로필 한도 조회 실패 id=\(profileID.uuidString) error=\(errorMessage)")
             }
         }
@@ -745,18 +896,16 @@ final class AppModel: ObservableObject {
         using report: EnvironmentReport,
         updatesCurrentAccount: Bool
     ) async {
-        guard let client = appServerClient(from: report) else {
-            return
-        }
+        rateLimits = nil
+        rateLimitProfileID = nil
 
-        let account: AccountIdentity
+        var account: AccountIdentity
         let authenticationFileLimits: AccountRateLimits?
         do {
-            guard let refreshedAccount = try await client.readAccount(refreshToken: false) else {
-                return
-            }
-            account = refreshedAccount
-            authenticationFileLimits = try await client.readRateLimits()
+            let result = try await readAuthenticationFileUsage()
+            account = result.account
+            authenticationFileLimits = result.rateLimits
+            if let plan = authenticationFileLimits?.planType { account.planType = plan }
         } catch {
             rateLimitFailure = rateLimitUnavailableMessage(for: storedAccount, requestFailed: true)
             SecureLogger.error("auth.json 계정 한도 새로고침 실패: \(Redactor.redact(error.localizedDescription))")
@@ -774,19 +923,29 @@ final class AppModel: ObservableObject {
         rateLimitProfileID = nil
 
         guard
-            let authenticationFileLimits,
+            authenticationFileLimits != nil,
             let email = account.email,
-            let profile = try? await profileStore.profile(matchingAccountEmail: email)
+            let profile = try? await profileStore.profile(matchingAccountEmail: email),
+            profileIdentityWarnings[profile.id] == nil
         else { return }
 
         rateLimitProfileID = profile.id
-        profileRateLimits[profile.id] = ProfileRateLimitStatus(
-            account: account,
-            rateLimits: authenticationFileLimits,
-            checkedAt: Date()
-        )
-        profileRateLimitFailures[profile.id] = nil
+        // Profile rows use their isolated probe, never a shared-home response
+        // that may have raced an external account change.
         SecureLogger.info("auth.json 계정 한도 조회 성공 profile=\(profile.id.uuidString)")
+    }
+
+    private func readAuthenticationFileUsage() async throws -> ProfileRateLimitProbeResult {
+        let data = try Data(contentsOf: paths.authFile, options: .mappedIfSafe)
+        let result = try await DesktopAccountUsageProbe().read(
+            secret: ProfileSecret(authCache: data, accountEmail: nil, planType: nil)
+        )
+        // The official app owns this file and can replace it during the HTTP
+        // request. Do not label a response from the previous cache as current.
+        guard try Data(contentsOf: paths.authFile, options: .mappedIfSafe) == data else {
+            throw SwitcherError.fileOperation("조회 중 저장 인증이 변경되었습니다. 다시 새로고침하세요.")
+        }
+        return result
     }
 
     private func rateLimitUnavailableMessage(
@@ -822,6 +981,7 @@ extension SwitchPhase {
     var koreanDescription: String {
         switch self {
         case .idle: "대기 중"
+        case .checkingTargetAccount: "전환할 계정의 서버 인증 확인 중"
         case .checkingProcesses: "실행 중인 Codex 작업 확인 중"
         case .closingConflictingProcesses: "승인된 Codex CLI 정상 종료 중"
         case .checkingAuthenticationSource: "인증 저장 방식 확인 중"
@@ -832,8 +992,10 @@ extension SwitchPhase {
         case .replacingAuthentication: "인증 교체 중"
         case .validatingAccount: "새 계정 검증 중"
         case .verifyingAuthenticationIsolation: "인증 외 보호 상태 불변 확인 중"
+        case .preservingProjectState: "프로젝트·고정 항목·대화 분류 보존 중"
         case .relaunchingOfficialApp: "공식 앱 재실행 중"
         case .verifyingSessionProtection: "세션 보호 상태 확인 중"
+        case .verifyingProjectState: "전환 후 프로젝트·대화 분류 확인 중"
         case .rollingBack: "이전 인증으로 자동 롤백 중"
         case .completed: "완료"
         }

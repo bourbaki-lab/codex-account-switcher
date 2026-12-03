@@ -163,6 +163,11 @@ public struct ProcessSummary: Equatable, Sendable {
     public var isOfficialAppProcess: Bool
     public var blocksSwitch: Bool
     public var usesHostManagedAuthentication: Bool
+    public var instanceIdentity: ProcessInstanceIdentity?
+    /// Only Codex CLI wrappers and native Codex descendants, never their job producer.
+    public var terminationTargets: [ProcessInstanceIdentity]
+    /// An immediate, independently identified script parent. Never a shell or shared app server.
+    public var cliProducer: CLIProducerDescriptor?
 
     public init(
         pid: Int32,
@@ -170,7 +175,10 @@ public struct ProcessSummary: Equatable, Sendable {
         executable: String,
         isOfficialAppProcess: Bool,
         blocksSwitch: Bool,
-        usesHostManagedAuthentication: Bool = false
+        usesHostManagedAuthentication: Bool = false,
+        instanceIdentity: ProcessInstanceIdentity? = nil,
+        terminationTargets: [ProcessInstanceIdentity] = [],
+        cliProducer: CLIProducerDescriptor? = nil
     ) {
         self.pid = pid
         self.parentPID = parentPID
@@ -178,6 +186,9 @@ public struct ProcessSummary: Equatable, Sendable {
         self.isOfficialAppProcess = isOfficialAppProcess
         self.blocksSwitch = blocksSwitch
         self.usesHostManagedAuthentication = usesHostManagedAuthentication
+        self.instanceIdentity = instanceIdentity
+        self.terminationTargets = terminationTargets
+        self.cliProducer = cliProducer
     }
 
     public var safeDescription: String {
@@ -199,6 +210,8 @@ public struct CodexProcessScanner: Sendable {
     }
 
     public func scan(officialAppPath: String?) throws -> [ProcessSummary] {
+        let identityReader = DarwinProcessIdentityReader()
+        let before = identityReader.snapshot()
         let result = try runner.run(
             executable: URL(fileURLWithPath: "/bin/ps"),
             arguments: ["-Ao", "pid=,ppid=,command="],
@@ -207,20 +220,33 @@ public struct CodexProcessScanner: Sendable {
         guard result.exitCode == 0 else {
             throw SwitcherError.fileOperation("실행 중인 Codex 프로세스를 확인하지 못했습니다")
         }
-        return parse(output: result.output, officialAppPath: officialAppPath)
+        // Match identities on both sides of ps: a PID reused while ps runs cannot
+        // attach an old command to a new process instance and authorize its kill.
+        let stableIdentities = before.filter { pid, identity in identityReader.identity(for: pid) == identity }
+        return parse(output: result.output, officialAppPath: officialAppPath, identities: stableIdentities)
     }
 
-    public func parse(output: String, officialAppPath: String?) -> [ProcessSummary] {
+    public func parse(
+        output: String,
+        officialAppPath: String?,
+        identities: [Int32: ProcessInstanceIdentity] = [:]
+    ) -> [ProcessSummary] {
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let processes: [ParsedProcess] = output.split(separator: "\n").compactMap { line in
             let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
-            guard fields.count == 3, let pid = Int32(fields[0]), let ppid = Int32(fields[1]), pid != currentPID else {
+            guard fields.count == 3, let pid = Int32(fields[0]), let ppid = Int32(fields[1]) else {
                 return nil
             }
             return ParsedProcess(pid: pid, parentPID: ppid, command: String(fields[2]))
         }
 
         let processesByPID = Dictionary(uniqueKeysWithValues: processes.map { ($0.pid, $0) })
+        var protectedPIDs: Set<Int32> = [currentPID]
+        var ancestor = processesByPID[currentPID]?.parentPID ?? getppid()
+        while ancestor > 1, protectedPIDs.insert(ancestor).inserted {
+            guard let process = processesByPID[ancestor] else { break }
+            ancestor = process.parentPID
+        }
         let officialPIDs = Set(processes.compactMap { process -> Int32? in
             isOfficialProcess(command: process.command, officialAppPath: officialAppPath) ? process.pid : nil
         })
@@ -245,18 +271,46 @@ public struct CodexProcessScanner: Sendable {
         })
 
         return processes.compactMap { process in
+            guard process.pid != currentPID else { return nil }
             let official = officialPIDs.contains(process.pid)
             let blocksSwitch = blockerPIDs.contains(process.pid)
             guard official || blocksSwitch else { return nil }
             let executable = codexCLIExecutable(in: process.command)
                 ?? String(process.command.split(whereSeparator: \.isWhitespace).first ?? "unknown")
+            let cliTree = blocksSwitch ? processes.filter { candidate in
+                standalonePIDs.contains(candidate.pid)
+                    && (candidate.pid == process.pid || hasAncestor(
+                        startingAt: candidate.parentPID,
+                        in: [process.pid],
+                        processesByPID: processesByPID
+                      ))
+            } : []
+            let targets = cliTree.compactMap { identities[$0.pid] }
+            let producer: CLIProducerDescriptor? = {
+                guard blocksSwitch,
+                      !protectedPIDs.contains(process.parentPID),
+                      !officialPIDs.contains(process.parentPID),
+                      !standalonePIDs.contains(process.parentPID),
+                      let parent = processesByPID[process.parentPID],
+                      !isTrustedCodexHelper(command: parent.command),
+                      !hasAncestor(startingAt: parent.parentPID, in: officialPIDs, processesByPID: processesByPID),
+                      let identity = identities[parent.pid]
+                else { return nil }
+                return CLIProducerDescriptor.detect(
+                    identity: identity,
+                    arguments: parent.command.split(whereSeparator: \.isWhitespace).map(String.init)
+                )
+            }()
             return ProcessSummary(
                 pid: process.pid,
                 parentPID: process.parentPID,
                 executable: executable,
                 isOfficialAppProcess: official,
                 blocksSwitch: blocksSwitch,
-                usesHostManagedAuthentication: official && isHostManagedAppServer(command: process.command)
+                usesHostManagedAuthentication: official && isHostManagedAppServer(command: process.command),
+                instanceIdentity: targets.count == cliTree.count ? identities[process.pid] : nil,
+                terminationTargets: targets,
+                cliProducer: producer
             )
         }
     }

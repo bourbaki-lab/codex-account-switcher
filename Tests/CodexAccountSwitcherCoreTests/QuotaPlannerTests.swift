@@ -85,6 +85,20 @@ final class QuotaPlannerTests: XCTestCase {
 
     // MARK: - Codex snapshot
 
+    func testUncertainProfilesAreExcludedAndLivePlanOverridesSavedPlan() {
+        let duplicate = AccountProfile(displayName: "Duplicate", planType: "prolite")
+        let valid = AccountProfile(displayName: "Valid", planType: "prolite")
+        let limits = AccountRateLimits(limitID: "codex", planType: "pro",
+            primary: RateLimitWindow(usedPercent: 28, windowDurationMinutes: 10_080, resetsAt: now + hour),
+            secondary: nil)
+        let result = QuotaSnapshots.codex(profiles: [duplicate, valid],
+            limits: [duplicate.id: (limits, now), valid.id: (limits, now)], excludedProfileIDs: [duplicate.id])
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(result.first?.name, "Valid")
+        XCTAssertEqual(result.first?.planName, "Pro")
+        XCTAssertEqual(result.first?.weekly?.usedPercent, 28)
+    }
+
     func testCodexWindowsAreClassifiedByDuration() {
         let profile = AccountProfile(displayName: "Pro", planType: "pro")
         let limits = AccountRateLimits(

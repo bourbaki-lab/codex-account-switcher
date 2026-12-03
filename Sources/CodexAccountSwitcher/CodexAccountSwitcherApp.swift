@@ -3,6 +3,19 @@ import Darwin
 import SwiftUI
 
 @main
+@MainActor
+enum SwitcherEntryPoint {
+    static func main() async {
+        if CommandLine.arguments.contains("--relay-command") {
+            Darwin.exit(await RelayCredentialCommand.run())
+        }
+        if let status = CLIProducerWatchdog.runIfRequested() {
+            Darwin.exit(status)
+        }
+        CodexAccountSwitcherApp.main()
+    }
+}
+
 struct CodexAccountSwitcherApp: App {
     @StateObject private var model: AppModel
     @StateObject private var claude = ClaudeDashboardModel()
@@ -16,6 +29,12 @@ struct CodexAccountSwitcherApp: App {
         }
         let model = AppModel()
         _model = StateObject(wrappedValue: model)
+        do {
+            try RelayCredentialServer.shared.start()
+            model.relayServiceDidStart()
+        } catch {
+            model.relayServiceDidFail(error)
+        }
         Task { @MainActor in
             await model.bootstrap()
         }

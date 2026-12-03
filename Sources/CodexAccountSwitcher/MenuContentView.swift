@@ -49,10 +49,10 @@ struct MenuContentView: View {
         usage
         Divider()
         profiles
+        status
         controls
         Divider()
         continuity
-        status
     }
 
     private var header: some View {
@@ -217,6 +217,8 @@ struct MenuContentView: View {
     private var profiles: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("등록된 계정").font(.caption).foregroundStyle(.secondary)
+            Text("계정 전환 시 공식 앱을 재시작합니다.")
+                .font(.caption2).foregroundStyle(.secondary)
             if !model.oneClickSwitchAvailability.isAvailable,
                model.oneClickSwitchAvailability.reason != "환경 확인 중",
                let reason = model.oneClickSwitchAvailability.reason {
@@ -247,13 +249,17 @@ struct MenuContentView: View {
     }
 
     private func profileRow(_ profile: AccountProfile) -> some View {
-        let isVerifiedActive = profile.isActive && model.accountDisplayMode != .officialHostManaged
+        let warning = model.profileIdentityWarnings[profile.id]
+        let livePlan = model.profileRateLimits[profile.id]?.rateLimits.planType
+        let planLabel = warning != nil ? "계정 연결 확인 필요" : livePlan?.capitalized
+            ?? profile.planType.map { "\($0.capitalized) (저장값)" }
+        let isVerifiedActive = warning == nil && profile.isActive && model.accountDisplayMode != .officialHostManaged
         return HStack {
             Image(systemName: isVerifiedActive ? "largecircle.fill.circle" : "circle")
                 .foregroundStyle(isVerifiedActive ? .green : .secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(profile.displayName)
-                Text([profile.planType?.capitalized, profile.maskedEmail].compactMap { $0 }.joined(separator: " · "))
+                Text([planLabel, profile.maskedEmail].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if profile.isActive && model.accountDisplayMode == .officialHostManaged {
@@ -261,7 +267,15 @@ struct MenuContentView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                if let summary = profileRateLimitSummary(profile) {
+                if let warning {
+                    Text(warning)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("… → 브라우저로 계정 변경에서 복구")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if let summary = profileRateLimitSummary(profile) {
                     Text(summary)
                         .font(.caption2)
                         .foregroundStyle(.blue)
@@ -273,24 +287,21 @@ struct MenuContentView: View {
                 }
             }
             Spacer()
-            if !isVerifiedActive {
-                if model.oneClickSwitchAvailability.isAvailable {
-                    Button("전환") { model.requestSwitch(to: profile) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(model.isBusy || model.isRefreshingRateLimits)
-                } else {
-                    Text("원클릭 불가")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(.orange.opacity(0.12), in: Capsule())
-                        .help(model.oneClickSwitchAvailability.reason ?? "원클릭 전환을 사용할 수 없습니다")
-                }
+            if model.profileRateLimitFailures[profile.id] == "재로그인 필요" {
+                Button("재로그인") { model.reauthenticate(profile) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isBusy || model.isRefreshingRateLimits)
+            } else {
+                Button("계정 전환") { model.requestSwitch(to: profile) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isBusy || !model.oneClickSwitchAvailability.isAvailable || warning != nil)
             }
             Menu {
                 Button("별명 바꾸기") { model.editNickname(profile) }
+                Divider()
+                Button("같은 계정으로 재로그인") { model.reauthenticate(profile) }
                 Divider()
                 Button("브라우저로 계정 변경") { model.requestAccountChange(profile, flow: .browser) }
                 Button("Device Code로 계정 변경") { model.requestAccountChange(profile, flow: .deviceCode) }

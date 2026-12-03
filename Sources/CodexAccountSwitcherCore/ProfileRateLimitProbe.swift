@@ -25,13 +25,19 @@ public struct ProfileRateLimitProbeResult: Sendable {
 /// Reads one encrypted profile's Codex limits without replacing the user's
 /// shared CODEX_HOME. Plaintext authentication exists only inside a private,
 /// randomly named temporary home and is removed immediately after the probe.
-public struct ProfileRateLimitProbe: Sendable {
+public protocol ProfileAccountProbing: Sendable {
+    func read(secret: ProfileSecret) async throws -> ProfileRateLimitProbeResult
+}
+
+public struct ProfileRateLimitProbe: ProfileAccountProbing {
     private let binaryURL: URL
     private let writer: AtomicFileWriter
+    private let forceRefresh: Bool
 
-    public init(binaryURL: URL, writer: AtomicFileWriter = AtomicFileWriter()) {
+    public init(binaryURL: URL, writer: AtomicFileWriter = AtomicFileWriter(), forceRefresh: Bool = false) {
         self.binaryURL = binaryURL
         self.writer = writer
+        self.forceRefresh = forceRefresh
     }
 
     public func read(secret: ProfileSecret) async throws -> ProfileRateLimitProbeResult {
@@ -55,14 +61,14 @@ public struct ProfileRateLimitProbe: Sendable {
         try writer.write(secret.authCache, to: authFile)
 
         let connection = AppServerConnection(binaryURL: binaryURL, codexHome: temporaryHome)
-        try await connection.start()
         defer { connection.stop() }
+        try await connection.start()
 
         let accountResult = try await connection.request(
             method: "account/read",
-            params: .object(["refreshToken": .bool(false)])
+            params: .object(["refreshToken": .bool(forceRefresh)])
         )
-        guard let account = try CodexAppServerClient.parseAccount(accountResult) else {
+        guard var account = try CodexAppServerClient.parseAccount(accountResult) else {
             throw SwitcherError.accountVerificationFailed("저장 프로필의 계정 정보를 확인하지 못했습니다")
         }
         try verify(account: account, matches: secret)
@@ -81,6 +87,12 @@ public struct ProfileRateLimitProbe: Sendable {
         }
         let refreshedAuthCache = try Data(contentsOf: authFile, options: .mappedIfSafe)
         try AuthCacheValidator.validate(refreshedAuthCache)
+        if let plan = rateLimits?.planType { account.planType = plan }
+        guard ProfileIdentity.matches(secret, ProfileSecret(
+            authCache: refreshedAuthCache, accountEmail: account.email, planType: account.planType
+        )) else {
+            throw SwitcherError.accountVerificationFailed("한도 조회 중 프로필의 계정 연결이 바뀌었습니다")
+        }
 
         return ProfileRateLimitProbeResult(
             account: account,

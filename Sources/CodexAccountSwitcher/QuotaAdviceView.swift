@@ -12,6 +12,12 @@ struct QuotaAdviceView: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let plan = QuotaPlanner.plan(snapshots, now: context.date)
             VStack(alignment: .leading, spacing: 10) {
+                if !model.profileIdentityWarnings.isEmpty {
+                    Text("계정 연결 확인이 필요한 Codex 프로필 \(model.profileIdentityWarnings.count)개는 추천에서 제외했습니다. Codex 탭에서 확인하세요.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 ForEach(plan.recommendations, id: \.provider) { recommendation in
                     recommendationCard(recommendation)
                 }
@@ -50,7 +56,10 @@ struct QuotaAdviceView: View {
 
     private var snapshots: [QuotaAccountSnapshot] {
         let codexLimits = model.profileRateLimits.mapValues { (rateLimits: $0.rateLimits, checkedAt: $0.checkedAt) }
-        var result = QuotaSnapshots.codex(profiles: model.profiles, limits: codexLimits)
+        var result = QuotaSnapshots.codex(
+            profiles: model.profiles, limits: codexLimits,
+            excludedProfileIDs: Set(model.profileIdentityWarnings.keys)
+        )
         if let report = claude.report {
             result += QuotaSnapshots.claude(report: report, estimates: claude.quotaEstimates)
         }

@@ -18,7 +18,17 @@ public struct RecoveryStore: Sendable {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try writer.write(try vault.encrypt(authentication), to: paths.latestRecoveryFile)
+        let existing = try FileManager.default.contentsOfDirectory(at: paths.recoveryDirectory, includingPropertiesForKeys: nil)
+        if FileManager.default.fileExists(atPath: paths.latestRecoveryFile.path),
+           !existing.contains(where: { $0.pathExtension == "recovery" && $0.lastPathComponent != "latest.recovery" }) {
+            let previous = try Data(contentsOf: paths.latestRecoveryFile)
+            try writer.write(previous, to: paths.recoveryDirectory.appending(path: "\(UUID().uuidString).recovery"))
+        }
+        let encrypted = try vault.encrypt(authentication)
+        // A later switch must not destroy the only copy of an earlier account.
+        let historical = paths.recoveryDirectory.appending(path: "\(UUID().uuidString).recovery")
+        try writer.write(encrypted, to: historical)
+        try writer.write(encrypted, to: paths.latestRecoveryFile)
     }
 
     public func restoreLatest() throws {
