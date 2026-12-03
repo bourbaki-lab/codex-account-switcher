@@ -34,8 +34,9 @@
 - 공식 앱과 그 자식 App Server는 정상 종료·재실행 대상입니다.
 - 별도 터미널이나 IDE에서 실행된 standalone Codex CLI는 논리 프로세스 트리 단위로 감지합니다.
 - `Codex Computer Use.app` 같은 신뢰된 공식 helper는 standalone CLI blocker로 오인하지 않습니다.
-- blocker가 있으면 사용자에게 목록을 보여주며, 명시적 승인 후 `SIGINT`와 `SIGTERM`으로만 정상 종료를 시도합니다.
-- 정상 종료되지 않으면 인증 파일을 변경하기 전에 전환을 중단합니다.
+- blocker가 있으면 사용자에게 목록을 보여주며, 명시적 승인 후 `SIGINT`와 `SIGTERM`으로 정상 종료를 시도합니다. 사용자가 강제 종료를 따로 고른 경우에만 응답하지 않는 기존 CLI에 `SIGKILL`을 씁니다(build 14부터).
+- 종료를 확인하지 못하면 인증 파일을 변경하기 전에 전환을 중단합니다.
+- CLI를 반복 생성하는 Node/Python 작업 스크립트는 사용자 승인 후 일시정지했다가 재개합니다(build 15부터, 최대 240초).
 
 ## 공유 로컬 상태
 
@@ -69,7 +70,7 @@
 
 | 검증 | 결과 |
 |---|---|
-| `scripts/test.sh` | 46 tests, 0 failures |
+| `scripts/test.sh` | 154 tests, 4 skipped, 0 failures (2026-12-03, build 22) |
 | 가짜 `CODEX_HOME` 10회 전환 | 통과 |
 | coordinator 대상 검증·재실행·세션 삭제 실패 자동 롤백 | 통과 |
 | 대상 적용 검증의 중복 refresh 금지 회귀 테스트 | 통과 |

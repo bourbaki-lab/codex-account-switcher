@@ -2,7 +2,7 @@
 
 ## 경계
 
-공식 ChatGPT/Codex 앱은 프로젝트, thread, 터미널, 모델 호출, 승인, 샌드박스를 계속 담당합니다. Switcher는 인증 프로필, 공식 앱 lifecycle, 세션 보호 검증만 담당합니다.
+공식 ChatGPT/Codex 앱은 프로젝트, thread, 터미널, 모델 호출, 승인, 샌드박스를 계속 담당합니다. Switcher는 인증 프로필, 공식 앱 lifecycle, 세션 보호 검증, 계정 전환 때의 로컬 사이드바 구성 전달을 담당합니다.
 
 ```mermaid
 flowchart LR
@@ -35,6 +35,13 @@ flowchart LR
 - `OfficialAppAccountController`: Guided Switch에서 System Events로 공식 앱의 표준 로그아웃 메뉴 실행
 - `RecoveryStore`: 마지막 정상 인증의 암호화 백업·복원
 - `ContinuityTestStore` / `SessionMarkerFinder`: CAS marker와 실제 사용자 판정 기록
+- `ProfileIdentity` / `ProfileCredentialCoordinator`: 프로필과 계정의 일대일 대응 검사, 전환 lock 아래에서의 프로필 인증 확인·갱신·삭제
+- `CodexProcessController` / `ProcessInstanceIdentity`: 승인된 CLI 프로세스(PID와 시작 시각)에만 종료 신호 전달
+- `CLIProducerSuspension`: CLI를 반복 생성하는 작업 스크립트의 승인 후 일시정지와, 별도 감시 프로세스에 의한 재개
+- `DesktopAccountUsageProbe`: 현재 `auth.json` 계정의 사용량을 읽기 전용 HTTP 요청으로 조회
+- `LocalProjectStateTransfer`: 공식 앱이 멈춘 동안 `.codex-global-state.json`의 로컬 사이드바 필드를 대상 계정 슬롯에 전달, 검증, 롤백
+- `AccountRouting` / `RelayCredentialServer`: 대화별 계정 지정 실험. 메뉴에는 없지만 로컬 소켓은 실행 시 열립니다([보안 정책](../SECURITY.md))
+- `ClaudeDesktopSessions` 외: Claude 탭의 로컬 파일 읽기와 세션 목록 복사
 
 ## 등록 흐름
 
@@ -50,7 +57,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["lock + process gate"] --> P["credential store + runtime preflight"]
+    T["lock + target account probe"] --> A["process gate: approved CLI stop / worker pause"]
+    A --> P["credential store + runtime preflight"]
     P --> B["protected-state content snapshot"]
     B --> C["refresh and seal current auth"]
     C --> D["normal quit official app"]
@@ -58,9 +66,12 @@ flowchart TD
     E --> F["atomic auth replacement"]
     F --> G["account/read + exact identity check"]
     G --> Q["quiet manifest must be unchanged"]
-    Q --> H["relaunch official app"]
+    Q --> S["transfer local sidebar state to target slot"]
+    S --> H["relaunch official app"]
     H --> I["post snapshot and deletion gate"]
-    I --> J["complete"]
+    I --> K["verify identity, limits, project state"]
+    K --> J["resume workers, complete"]
+    K -->|failure| R
     F -->|failure| R["restore previous auth"]
     G -->|failure| R
     Q -->|protected state changed| R
@@ -75,7 +86,7 @@ flowchart TD
 
 공식 앱이 `chatgptAuthTokens` 같은 호스트 관리형 인증을 사용해도 private token을 읽거나 주입하지 않습니다. 대신 유효한 파일 인증과 새 App Server의 계정 응답이 확인되면 `auth.json` 교체를 호환 모드로 허용합니다. 별도 App Server 검증은 공식 데스크톱 호스트가 같은 계정을 수용했다는 증거가 아니므로, 재실행 후 실제 계정은 사용자가 확인합니다. 적용되지 않았을 때만 Guided Switch로 공식 앱의 표준 로그아웃 메뉴를 실행합니다.
 
-남은 한도 조회도 같은 경계를 지킵니다. 현재 `auth.json` 계정은 공유 `CODEX_HOME`의 새 App Server에서 직접 조회하고, 정확한 이메일이 일치하는 프로필 행에도 같은 값을 표시합니다. 등록된 나머지 프로필은 무작위 임시 홈에서 각각 `account/read`와 `account/rateLimits/read`를 실행하고 평문 인증을 즉시 제거합니다. 한도 창의 `resetsAt`은 로컬 절대 날짜·시각으로 표시하고, `rateLimitResetCredits.availableCount`와 사용 가능한 상세 내역의 가장 빠른 `expiresAt`으로 초기화권 수량·사용기한을 표시합니다. host-managed 화면의 상단 값은 `auth.json 인증 기준`으로 표시하며 공식 앱 내부 계정의 값이라고 표시하지 않습니다. 만료되거나 검증할 수 없는 프로필은 수치를 추정하지 않고 인증 갱신 상태를 노출하며, 요청 실패와 서버의 정상적인 데이터 미제공을 구분합니다.
+남은 한도 조회도 같은 경계를 지킵니다. 현재 `auth.json` 계정은 인증을 갱신하지 않는 읽기 전용 HTTP 요청(`DesktopAccountUsageProbe`)으로 조회합니다. 등록된 나머지 프로필은 무작위 임시 홈에서 각각 `account/read`와 `account/rateLimits/read`를 실행하고 평문 인증을 즉시 제거합니다. 한도 창의 `resetsAt`은 로컬 절대 날짜·시각으로 표시하고, `rateLimitResetCredits.availableCount`와 사용 가능한 상세 내역의 가장 빠른 `expiresAt`으로 초기화권 수량·사용기한을 표시합니다. host-managed 화면의 상단 값은 `auth.json 인증 기준`으로 표시하며 공식 앱 내부 계정의 값이라고 표시하지 않습니다. 만료되거나 검증할 수 없는 프로필은 수치를 추정하지 않고 인증 갱신 상태를 노출하며, 요청 실패와 서버의 정상적인 데이터 미제공을 구분합니다.
 
 팝오버 생명주기에 연결된 자동 갱신 task가 열릴 때 즉시, 이후 30초 간격으로 위 한도 조회만 반복합니다. 환경 전수 검사와 세션 스냅샷은 반복하지 않으며, 팝오버가 닫혀 SwiftUI task가 취소되면 다음 조회도 중단됩니다. 계정 전환이나 복구 작업이 진행 중일 때는 자동 갱신을 건너뜁니다.
 
