@@ -88,6 +88,79 @@ final class SecurityAndProfileTests: XCTestCase {
         XCTAssertEqual(first, second)
     }
 
+    /// Every name here is made up for the test. The real item of this app is never touched.
+    private func renamedStores() -> (former: SystemKeychainStore, current: SystemKeychainStore) {
+        let id = UUID().uuidString
+        let formerService = "com.example.former.CodexAccountSwitcher.tests.\(id)"
+        return (
+            SystemKeychainStore(service: formerService, account: "test-key-\(id)", formerDigests: []),
+            SystemKeychainStore(
+                service: "com.example.current.CodexAccountSwitcher.tests.\(id)",
+                account: "test-key-\(id)",
+                formerDigests: [FormerKeychainKey.digest(of: formerService)]
+            )
+        )
+    }
+
+    func testKeyFromFormerIdentifierStillOpensSavedProfiles() throws {
+        let (former, current) = renamedStores()
+        defer { try? former.deleteKey(); try? current.deleteKey() }
+        let plaintext = TestFixtures.authentication("account-a")
+        let saved = try CryptoVault(keyStore: former).encrypt(plaintext)
+
+        XCTAssertEqual(try CryptoVault(keyStore: current).decrypt(saved), plaintext)
+
+        // It has its own copy now, and the former one is still there for an older build.
+        XCTAssertEqual(try CryptoVault(keyStore: former).decrypt(saved), plaintext)
+        try former.deleteKey()
+        XCTAssertEqual(try CryptoVault(keyStore: current).decrypt(saved), plaintext)
+    }
+
+    func testCurrentKeyWinsOverFormerKey() throws {
+        let (former, current) = renamedStores()
+        defer { try? former.deleteKey(); try? current.deleteKey() }
+        let own = try current.loadOrCreateKey().withUnsafeBytes { Data($0) }
+        let old = try former.loadOrCreateKey().withUnsafeBytes { Data($0) }
+
+        XCTAssertNotEqual(own, old)
+        XCTAssertEqual(try current.loadOrCreateKey().withUnsafeBytes { Data($0) }, own)
+    }
+
+    func testKeyOfAnUnknownServiceIsNotTaken() throws {
+        let (former, _) = renamedStores()
+        let stranger = SystemKeychainStore(service: former.service + ".other", account: former.account, formerDigests: ["0"])
+        defer { try? former.deleteKey(); try? stranger.deleteKey() }
+        let old = try former.loadOrCreateKey().withUnsafeBytes { Data($0) }
+
+        XCTAssertNotEqual(try stranger.loadOrCreateKey().withUnsafeBytes { Data($0) }, old)
+    }
+
+    func testDeletingTheKeyDeletesTheFormerOneToo() throws {
+        let (former, current) = renamedStores()
+        defer { try? former.deleteKey(); try? current.deleteKey() }
+        let old = try former.loadOrCreateKey().withUnsafeBytes { Data($0) }
+        _ = try current.loadOrCreateKey()
+
+        try current.deleteKey()
+
+        XCTAssertNotEqual(try current.loadOrCreateKey().withUnsafeBytes { Data($0) }, old)
+    }
+
+    func testUnusableFormerKeyStopsInsteadOfMakingANewOne() throws {
+        let (former, current) = renamedStores()
+        defer { try? former.deleteKey(); try? current.deleteKey() }
+        let status = SecItemAdd([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: former.service,
+            kSecAttrAccount as String: former.account,
+            kSecValueData as String: Data("short".utf8)
+        ] as CFDictionary, nil)
+        XCTAssertEqual(status, errSecSuccess)
+
+        XCTAssertThrowsError(try current.loadOrCreateKey())
+        XCTAssertThrowsError(try current.loadOrCreateKey(), "the failed attempt must not leave a new key behind")
+    }
+
     func testProcessKeyCacheReadsBackingStoreOnlyOnceUntilDeletion() throws {
         let backing = CountingKeyStore()
         let cached = ProcessCachedSecretKeyStore(backing: backing)
